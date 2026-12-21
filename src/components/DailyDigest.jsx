@@ -1,17 +1,137 @@
 import React, { useState, useEffect, useRef } from "react";
 
+const MALE_VOICE_NAMES = [
+  "duarte",
+  "cristiano",
+  "tiago",
+  "helder",
+  "hélder",
+  "antonio",
+  "antónio",
+  "ricardo",
+  "daniel",
+  "pedro",
+  "paulo",
+  "diogo",
+  "joao",
+  "joão",
+  "miguel",
+  "male",
+];
+
+const PREMIUM_KEYWORDS = ["natural", "online", "neural", "premium", "enhanced", "google"];
+
+function pickBestMalePtVoice(voices) {
+  if (!voices || voices.length === 0) return null;
+
+  const ptVoices = voices.filter((v) => v.lang && v.lang.toLowerCase().startsWith("pt"));
+  if (ptVoices.length === 0) return null;
+
+  const isPtPt = (v) => v.lang.toLowerCase() === "pt-pt";
+  const isPremium = (v) => {
+    const n = v.name.toLowerCase();
+    return PREMIUM_KEYWORDS.some((k) => n.includes(k));
+  };
+  const isMale = (v) => {
+    const n = v.name.toLowerCase();
+    return MALE_VOICE_NAMES.some((m) => n.includes(m));
+  };
+
+  // 1. Voz humana/natural masculina em pt-PT (ex: Microsoft Duarte Online Natural)
+  return (
+    ptVoices.find((v) => isPtPt(v) && isPremium(v) && isMale(v)) ||
+    // 2. Voz humana/natural masculina em qualquer português (ex: Microsoft Antonio Online Natural)
+    ptVoices.find((v) => isPremium(v) && isMale(v)) ||
+    // 3. Voz masculina local em pt-PT
+    ptVoices.find((v) => isPtPt(v) && isMale(v)) ||
+    // 4. Voz masculina local em qualquer português
+    ptVoices.find((v) => isMale(v)) ||
+    // 5. Qualquer voz natural/online em pt-PT
+    ptVoices.find((v) => isPtPt(v) && isPremium(v)) ||
+    // 6. Qualquer voz natural/online em português
+    ptVoices.find((v) => isPremium(v)) ||
+    // 7. Fallback pt-PT ou primeira voz pt disponível
+    ptVoices.find((v) => isPtPt(v)) ||
+    ptVoices[0]
+  );
+}
+
+function splitIntoChunks(text, maxLength = 180) {
+  if (!text) return [];
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+
+  const rawSentences = clean.match(/[^.!?]+[.!?]*/g) || [clean];
+  const chunks = [];
+
+  for (const sentence of rawSentences) {
+    const trimmed = sentence.trim();
+    if (!trimmed) continue;
+
+    if (trimmed.length <= maxLength) {
+      chunks.push(trimmed);
+    } else {
+      // Dividir frases longas em pausas naturais (vírgulas/ponto e vírgula) ou espaços
+      const parts = trimmed.split(/(?<=[,;:])\s+/);
+      let current = "";
+
+      for (const part of parts) {
+        if ((current + " " + part).trim().length <= maxLength) {
+          current = (current + " " + part).trim();
+        } else {
+          if (current) chunks.push(current);
+          if (part.length <= maxLength) {
+            current = part;
+          } else {
+            const words = part.split(" ");
+            current = "";
+            for (const word of words) {
+              if ((current + " " + word).trim().length <= maxLength) {
+                current = (current + " " + word).trim();
+              } else {
+                if (current) chunks.push(current);
+                current = word;
+              }
+            }
+          }
+        }
+      }
+      if (current) chunks.push(current);
+    }
+  }
+
+  return chunks;
+}
+
 function DailyDigest({ news }) {
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [digestText, setDigestText] = useState("");
   const [sentences, setSentences] = useState([]);
-
-  // Ref para controlar a fila de áudio
-  const isCancelled = useRef(false);
-  const currentAudio = useRef(null);
   const [isExpanded, setIsExpanded] = useState(false);
 
+  // Refs para controlar a fila de áudio e evitar garbage collection no Chrome
+  const isCancelled = useRef(false);
+  const currentUtterance = useRef(null);
+  const voicesRef = useRef([]);
+  const startTimeoutRef = useRef(null);
+
   useEffect(() => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+
+    const loadVoices = () => {
+      const available = window.speechSynthesis.getVoices();
+      if (available && available.length > 0) {
+        voicesRef.current = available;
+      }
+    };
+
+    loadVoices();
+    window.speechSynthesis.addEventListener("voiceschanged", loadVoices);
+
     return () => {
+      isCancelled.current = true;
+      if (startTimeoutRef.current) clearTimeout(startTimeoutRef.current);
+      window.speechSynthesis.removeEventListener("voiceschanged", loadVoices);
       window.speechSynthesis.cancel();
     };
   }, []);
@@ -76,63 +196,96 @@ function DailyDigest({ news }) {
     setSentences(textArray);
   }, [news]);
 
+  const stopSpeech = () => {
+    isCancelled.current = true;
+    if (startTimeoutRef.current) {
+      clearTimeout(startTimeoutRef.current);
+      startTimeoutRef.current = null;
+    }
+    currentUtterance.current = null;
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setIsSpeaking(false);
+  };
+
   const toggleSpeech = () => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      return;
+    }
+
     if (isSpeaking) {
-      window.speechSynthesis.cancel();
-      setIsSpeaking(false);
+      stopSpeech();
+      return;
+    }
+
+    const chunks = splitIntoChunks(digestText, 180);
+    if (chunks.length === 0) return;
+
+    const synth = window.speechSynthesis;
+    isCancelled.current = false;
+    setIsSpeaking(true);
+
+    const startQueue = () => {
+      if (isCancelled.current) return;
+
+      const voices =
+        voicesRef.current.length > 0 ? voicesRef.current : synth.getVoices();
+      const selectedVoice = pickBestMalePtVoice(voices);
+
+      let index = 0;
+
+      const speakNext = () => {
+        if (isCancelled.current || index >= chunks.length) {
+          currentUtterance.current = null;
+          setIsSpeaking(false);
+          return;
+        }
+
+        const utterance = new SpeechSynthesisUtterance(chunks[index]);
+        utterance.lang = selectedVoice?.lang || "pt-PT";
+        if (selectedVoice) {
+          utterance.voice = selectedVoice;
+        }
+        // Tom ligeiramente mais grave e ritmo natural de locutor
+        utterance.pitch = 0.95;
+        utterance.rate = 1.02;
+
+        utterance.onend = () => {
+          if (isCancelled.current) return;
+          index += 1;
+          speakNext();
+        };
+
+        utterance.onerror = (event) => {
+          if (
+            isCancelled.current ||
+            event?.error === "canceled" ||
+            event?.error === "interrupted"
+          ) {
+            return;
+          }
+          // Avança para o próximo bloco se um bloco falhar
+          index += 1;
+          speakNext();
+        };
+
+        currentUtterance.current = utterance;
+        if (synth.paused) {
+          synth.resume();
+        }
+        synth.speak(utterance);
+      };
+
+      speakNext();
+    };
+
+    // Evitar o bug do Chromium onde cancel() imediato antes de speak() cancela o novo áudio
+    if (synth.speaking || synth.pending) {
+      synth.cancel();
+      startTimeoutRef.current = setTimeout(startQueue, 80);
     } else {
-      window.speechSynthesis.cancel();
-
-      const utterance = new SpeechSynthesisUtterance(digestText);
-      utterance.lang = "pt-PT";
-
-      const voices = window.speechSynthesis.getVoices();
-      const ptVoices = voices.filter((v) => v.lang.startsWith("pt"));
-
-      // 1. Tentar encontrar vozes Online/Premium do Google (muito mais humanas e naturais)
-      let selectedVoice = ptVoices.find(
-        (v) =>
-          v.name.toLowerCase().includes("google") ||
-          v.name.toLowerCase().includes("natural") ||
-          v.name.toLowerCase().includes("premium") ||
-          v.name.toLowerCase().includes("online"),
-      );
-
-      // 2. Se não houver vozes premium, tentar voz masculina normal
-      if (!selectedVoice) {
-        const maleVoiceNames = [
-          "cristiano",
-          "tiago",
-          "helder",
-          "daniel",
-          "antonio",
-          "antónio",
-          "ricardo",
-          "male",
-        ];
-        selectedVoice = ptVoices.find((v) => {
-          const nameLower = v.name.toLowerCase();
-          return maleVoiceNames.some((maleName) =>
-            nameLower.includes(maleName),
-          );
-        });
-      }
-
-      // 3. Fallback absoluto
-      if (!selectedVoice) {
-        selectedVoice = ptVoices.find((v) => v.lang === "pt-PT") || ptVoices[0];
-      }
-
-      if (selectedVoice) utterance.voice = selectedVoice;
-
-      utterance.pitch = 1.0; 
-      utterance.rate = 1.05; 
-
-      utterance.onend = () => setIsSpeaking(false);
-      utterance.onerror = () => setIsSpeaking(false);
-
-      window.speechSynthesis.speak(utterance);
-      setIsSpeaking(true);
+      startQueue();
     }
   };
 
