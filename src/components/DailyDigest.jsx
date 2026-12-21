@@ -105,15 +105,19 @@ function splitIntoChunks(text, maxLength = 180) {
 
 function DailyDigest({ news }) {
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [isLoadingAudio, setIsLoadingAudio] = useState(false);
   const [digestText, setDigestText] = useState("");
   const [sentences, setSentences] = useState([]);
   const [isExpanded, setIsExpanded] = useState(false);
 
-  // Refs para controlar a fila de áudio e evitar garbage collection no Chrome
+  // Refs para controlar a fila de áudio (Duarte Neural + fallback Web Speech)
   const isCancelled = useRef(false);
+  const currentAudio = useRef(null);
+  const currentAudioUrl = useRef(null);
   const currentUtterance = useRef(null);
   const voicesRef = useRef([]);
   const startTimeoutRef = useRef(null);
+  const abortControllerRef = useRef(null);
 
   useEffect(() => {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
@@ -131,6 +135,15 @@ function DailyDigest({ news }) {
     return () => {
       isCancelled.current = true;
       if (startTimeoutRef.current) clearTimeout(startTimeoutRef.current);
+      if (abortControllerRef.current) abortControllerRef.current.abort();
+      if (currentAudio.current) {
+        currentAudio.current.pause();
+        currentAudio.current = null;
+      }
+      if (currentAudioUrl.current) {
+        URL.revokeObjectURL(currentAudioUrl.current);
+        currentAudioUrl.current = null;
+      }
       window.speechSynthesis.removeEventListener("voiceschanged", loadVoices);
       window.speechSynthesis.cancel();
     };
@@ -202,28 +215,43 @@ function DailyDigest({ news }) {
       clearTimeout(startTimeoutRef.current);
       startTimeoutRef.current = null;
     }
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    if (currentAudio.current) {
+      currentAudio.current.pause();
+      currentAudio.current.src = "";
+      currentAudio.current = null;
+    }
+    if (currentAudioUrl.current) {
+      URL.revokeObjectURL(currentAudioUrl.current);
+      currentAudioUrl.current = null;
+    }
     currentUtterance.current = null;
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
+    setIsLoadingAudio(false);
     setIsSpeaking(false);
   };
 
-  const toggleSpeech = () => {
+  const playWithWebSpeechFallback = (text) => {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      setIsLoadingAudio(false);
+      setIsSpeaking(false);
       return;
     }
 
-    if (isSpeaking) {
-      stopSpeech();
+    const chunks = splitIntoChunks(text, 180);
+    if (chunks.length === 0) {
+      setIsLoadingAudio(false);
+      setIsSpeaking(false);
       return;
     }
-
-    const chunks = splitIntoChunks(digestText, 180);
-    if (chunks.length === 0) return;
 
     const synth = window.speechSynthesis;
-    isCancelled.current = false;
+    setIsLoadingAudio(false);
     setIsSpeaking(true);
 
     const startQueue = () => {
@@ -247,7 +275,6 @@ function DailyDigest({ news }) {
         if (selectedVoice) {
           utterance.voice = selectedVoice;
         }
-        // Tom ligeiramente mais grave e ritmo natural de locutor
         utterance.pitch = 0.95;
         utterance.rate = 1.02;
 
@@ -265,7 +292,6 @@ function DailyDigest({ news }) {
           ) {
             return;
           }
-          // Avança para o próximo bloco se um bloco falhar
           index += 1;
           speakNext();
         };
@@ -280,12 +306,102 @@ function DailyDigest({ news }) {
       speakNext();
     };
 
-    // Evitar o bug do Chromium onde cancel() imediato antes de speak() cancela o novo áudio
     if (synth.speaking || synth.pending) {
       synth.cancel();
       startTimeoutRef.current = setTimeout(startQueue, 80);
     } else {
       startQueue();
+    }
+  };
+
+  const fetchDuarteAudio = async (chunkText, signal) => {
+    const response = await fetch("/.netlify/functions/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: chunkText }),
+      signal,
+    });
+
+    if (!response.ok) {
+      throw new Error(`TTS HTTP ${response.status}`);
+    }
+
+    const blob = await response.blob();
+    if (!blob || blob.size === 0) {
+      throw new Error("Empty audio blob");
+    }
+    return URL.createObjectURL(blob);
+  };
+
+  const toggleSpeech = async () => {
+    if (isSpeaking || isLoadingAudio) {
+      stopSpeech();
+      return;
+    }
+
+    const chunks = splitIntoChunks(digestText, 420);
+    if (chunks.length === 0) return;
+
+    isCancelled.current = false;
+    setIsLoadingAudio(true);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    try {
+      // Pré-carrega o primeiro bloco com a voz Duarte Neural
+      let nextAudioPromise = fetchDuarteAudio(chunks[0], controller.signal);
+
+      for (let i = 0; i < chunks.length; i++) {
+        if (isCancelled.current) break;
+
+        const audioUrl = await nextAudioPromise;
+        if (isCancelled.current) {
+          URL.revokeObjectURL(audioUrl);
+          break;
+        }
+
+        // Começa a pré-carregar o bloco seguinte enquanto este toca
+        if (i + 1 < chunks.length) {
+          nextAudioPromise = fetchDuarteAudio(chunks[i + 1], controller.signal).catch(
+            () => null,
+          );
+        }
+
+        setIsLoadingAudio(false);
+        setIsSpeaking(true);
+
+        currentAudioUrl.current = audioUrl;
+        const audio = new Audio(audioUrl);
+        currentAudio.current = audio;
+
+        await new Promise((resolve, reject) => {
+          audio.onended = resolve;
+          audio.onerror = reject;
+          audio.play().catch(reject);
+        });
+
+        URL.revokeObjectURL(audioUrl);
+        if (currentAudioUrl.current === audioUrl) {
+          currentAudioUrl.current = null;
+        }
+        if (currentAudio.current === audio) {
+          currentAudio.current = null;
+        }
+
+        if (i + 1 < chunks.length && !nextAudioPromise) break;
+      }
+
+      if (!isCancelled.current) {
+        setIsSpeaking(false);
+        setIsLoadingAudio(false);
+      }
+    } catch (err) {
+      if (isCancelled.current || err?.name === "AbortError") {
+        return;
+      }
+      console.warn("Duarte Neural TTS indisponível, a usar voz do browser:", err);
+      playWithWebSpeechFallback(digestText);
     }
   };
 
@@ -358,7 +474,11 @@ function DailyDigest({ news }) {
         }}
         disabled={!news || news.length === 0}
       >
-        {isSpeaking ? (
+        {isLoadingAudio ? (
+          <>
+            <span style={{ fontSize: "1.2rem" }}>⏳</span> A ligar emissão...
+          </>
+        ) : isSpeaking ? (
           <>
             <span style={{ fontSize: "1.2rem" }}>🛑</span> Parar Emissão
           </>

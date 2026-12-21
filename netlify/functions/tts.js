@@ -1,57 +1,51 @@
 import { Buffer } from 'node:buffer';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { EdgeTTS } from 'node-edge-tts';
 
-export const handler = async (event, context) => {
+export const handler = async (event) => {
   if (event.httpMethod !== 'POST') {
     return { statusCode: 405, body: 'Method Not Allowed' };
   }
 
-  try {
-    const { text } = JSON.parse(event.body);
+  const tmpFile = path.join(os.tmpdir(), `lumarnews-tts-${crypto.randomUUID()}.mp3`);
 
-    if (!text) {
+  try {
+    const { text } = JSON.parse(event.body || '{}');
+
+    if (!text || typeof text !== 'string' || !text.trim()) {
       return { statusCode: 400, body: 'Missing text parameter' };
     }
 
-    const apiKey = process.env.ELEVENLABS_API_KEY;
-    if (!apiKey) {
-      return { statusCode: 500, body: 'Server Configuration Error: Missing API Key' };
-    }
+    const cleanText = text.replace(/\s+/g, ' ').trim().slice(0, 1500);
 
-    // Voice ID fornecido pelo utilizador
-    const voiceId = 'JBFqnCBsd6RMkjVDRZzb';
-
-    const response = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}?output_format=mp3_44100_128`, {
-      method: 'POST',
-      headers: {
-        'Accept': 'audio/mpeg',
-        'xi-api-key': apiKey,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        text: text,
-        model_id: 'eleven_multilingual_v2',
-      }),
+    const tts = new EdgeTTS({
+      voice: 'pt-PT-DuarteNeural',
+      lang: 'pt-PT',
+      outputFormat: 'audio-24khz-48kbitrate-mono-mp3',
+      rate: '+2%',
+      pitch: '-2Hz',
+      timeout: 15000,
     });
 
-    if (!response.ok) {
-      const errText = await response.text();
-      console.error('ElevenLabs Error:', errText);
-      return { statusCode: response.status, body: errText };
-    }
+    await tts.ttsPromise(cleanText, tmpFile);
+    const audioBuffer = await fs.readFile(tmpFile);
 
-    const audioBuffer = await response.arrayBuffer();
-    
     return {
       statusCode: 200,
       headers: {
         'Content-Type': 'audio/mpeg',
-        'Cache-Control': 'public, max-age=3600' // cache for 1 hour to save credits if identical
+        'Cache-Control': 'public, max-age=3600',
       },
       body: Buffer.from(audioBuffer).toString('base64'),
       isBase64Encoded: true,
     };
   } catch (error) {
-    console.error('Function error:', error);
+    console.error('TTS Function error:', error);
     return { statusCode: 500, body: 'Internal Server Error' };
+  } finally {
+    await fs.unlink(tmpFile).catch(() => {});
   }
 };
