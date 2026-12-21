@@ -105,6 +105,7 @@ function splitIntoChunks(text, maxLength = 180) {
 
 function DailyDigest({ news }) {
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
   const [digestText, setDigestText] = useState("");
   const [sentences, setSentences] = useState([]);
@@ -118,6 +119,7 @@ function DailyDigest({ news }) {
   const voicesRef = useRef([]);
   const startTimeoutRef = useRef(null);
   const abortControllerRef = useRef(null);
+  const usingWebSpeechRef = useRef(false);
 
   useEffect(() => {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
@@ -211,6 +213,7 @@ function DailyDigest({ news }) {
 
   const stopSpeech = () => {
     isCancelled.current = true;
+    usingWebSpeechRef.current = false;
     if (startTimeoutRef.current) {
       clearTimeout(startTimeoutRef.current);
       startTimeoutRef.current = null;
@@ -234,12 +237,39 @@ function DailyDigest({ news }) {
     }
     setIsLoadingAudio(false);
     setIsSpeaking(false);
+    setIsPaused(false);
+  };
+
+  const pauseSpeech = () => {
+    if (usingWebSpeechRef.current) {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.pause();
+      }
+    } else if (currentAudio.current) {
+      currentAudio.current.pause();
+    }
+    setIsPaused(true);
+  };
+
+  const resumeSpeech = () => {
+    if (usingWebSpeechRef.current) {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.resume();
+      }
+      setIsPaused(false);
+    } else if (currentAudio.current) {
+      currentAudio.current
+        .play()
+        .then(() => setIsPaused(false))
+        .catch(() => {});
+    }
   };
 
   const playWithWebSpeechFallback = (text) => {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
       setIsLoadingAudio(false);
       setIsSpeaking(false);
+      setIsPaused(false);
       return;
     }
 
@@ -247,12 +277,15 @@ function DailyDigest({ news }) {
     if (chunks.length === 0) {
       setIsLoadingAudio(false);
       setIsSpeaking(false);
+      setIsPaused(false);
       return;
     }
 
+    usingWebSpeechRef.current = true;
     const synth = window.speechSynthesis;
     setIsLoadingAudio(false);
     setIsSpeaking(true);
+    setIsPaused(false);
 
     const startQueue = () => {
       if (isCancelled.current) return;
@@ -266,7 +299,9 @@ function DailyDigest({ news }) {
       const speakNext = () => {
         if (isCancelled.current || index >= chunks.length) {
           currentUtterance.current = null;
+          usingWebSpeechRef.current = false;
           setIsSpeaking(false);
+          setIsPaused(false);
           return;
         }
 
@@ -334,8 +369,17 @@ function DailyDigest({ news }) {
   };
 
   const toggleSpeech = async () => {
-    if (isSpeaking || isLoadingAudio) {
+    if (isLoadingAudio) {
       stopSpeech();
+      return;
+    }
+
+    if (isSpeaking) {
+      if (isPaused) {
+        resumeSpeech();
+      } else {
+        pauseSpeech();
+      }
       return;
     }
 
@@ -343,6 +387,8 @@ function DailyDigest({ news }) {
     if (chunks.length === 0) return;
 
     isCancelled.current = false;
+    usingWebSpeechRef.current = false;
+    setIsPaused(false);
     setIsLoadingAudio(true);
 
     const controller = new AbortController();
@@ -394,6 +440,7 @@ function DailyDigest({ news }) {
 
       if (!isCancelled.current) {
         setIsSpeaking(false);
+        setIsPaused(false);
         setIsLoadingAudio(false);
       }
     } catch (err) {
@@ -456,38 +503,64 @@ function DailyDigest({ news }) {
         Ouve um mix das melhores notícias de desporto e atualidade.
       </p>
 
-      <button
-        className="btn"
-        onClick={toggleSpeech}
-        style={{
-          fontSize: "1rem",
-          padding: "0.8rem 1rem",
-          background: isSpeaking ? "transparent" : "var(--primary)",
-          color: isSpeaking ? "var(--primary)" : "#fff",
-          border: isSpeaking ? "2px solid var(--primary)" : "none",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          gap: "0.5rem",
-          width: "100%",
-          marginTop: "0.5rem",
-        }}
-        disabled={!news || news.length === 0}
-      >
-        {isLoadingAudio ? (
-          <>
-            <span style={{ fontSize: "1.2rem" }}>⏳</span> A ligar emissão...
-          </>
-        ) : isSpeaking ? (
-          <>
-            <span style={{ fontSize: "1.2rem" }}>🛑</span> Parar Emissão
-          </>
-        ) : (
-          <>
-            <span style={{ fontSize: "1.2rem" }}>🎧</span> Iniciar Rádio
-          </>
+      <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.5rem" }}>
+        <button
+          className="btn"
+          onClick={toggleSpeech}
+          style={{
+            fontSize: "1rem",
+            padding: "0.8rem 1rem",
+            background: isSpeaking && !isPaused ? "transparent" : "var(--primary)",
+            color: isSpeaking && !isPaused ? "var(--primary)" : "#fff",
+            border: isSpeaking && !isPaused ? "2px solid var(--primary)" : "none",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: "0.5rem",
+            flex: 1,
+          }}
+          disabled={!news || news.length === 0}
+        >
+          {isLoadingAudio ? (
+            <>
+              <span style={{ fontSize: "1.2rem" }}>⏳</span> A ligar emissão...
+            </>
+          ) : isSpeaking && !isPaused ? (
+            <>
+              <span style={{ fontSize: "1.2rem" }}>⏸️</span> Pausar Emissão
+            </>
+          ) : isPaused ? (
+            <>
+              <span style={{ fontSize: "1.2rem" }}>▶️</span> Continuar Emissão
+            </>
+          ) : (
+            <>
+              <span style={{ fontSize: "1.2rem" }}>🎧</span> Iniciar Rádio
+            </>
+          )}
+        </button>
+
+        {(isSpeaking || isPaused) && (
+          <button
+            className="btn"
+            onClick={stopSpeech}
+            title="Parar e voltar ao início"
+            aria-label="Parar e voltar ao início"
+            style={{
+              fontSize: "1.1rem",
+              padding: "0.8rem 0.9rem",
+              background: "transparent",
+              color: "var(--text-color)",
+              border: "1px solid rgba(255,255,255,0.2)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            ⏹️
+          </button>
         )}
-      </button>
+      </div>
 
       {isExpanded && (
         <div
